@@ -1,0 +1,12 @@
+{
+  "id": "evt_1NxYzABC123",
+  "type": "api_version.deprecated",
+  "data": {
+    "object": {
+      "api_construct": "stripe.charges.create",
+      "old_pattern": "stripe.charges.create",
+      "new_pattern": "stripe.paymentIntents.create",
+      "description": "charges.create is deprecated in favor of paymentIntents.create"
+    }
+  }
+}

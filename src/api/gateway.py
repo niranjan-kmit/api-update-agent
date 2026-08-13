@@ -59,7 +59,19 @@ async def stripe_webhook(request: Request):
         pr_generator = PRGenerator(github_token=settings.github_token)
         pipeline = RemediationPipeline(sandbox, gitops_client, pr_generator, audit, session)
 
-        result = pipeline.process(change, repo_config, remediation_id)
+        try:
+            result = pipeline.process(change, repo_config, remediation_id)
+        except Exception as exc:
+            audit.log_event(remediation_id, "pipeline_failed", {"error": str(exc)})
+            record.status = "error"
+            session.commit()
+            return {
+                "status": "received",
+                "id": change.event_id,
+                "remediation_id": remediation_id,
+                "pipeline_status": "error",
+                "pr_url": None,
+            }
 
         record.status = result.status
         session.commit()

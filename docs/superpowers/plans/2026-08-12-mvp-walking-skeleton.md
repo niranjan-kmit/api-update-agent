@@ -812,7 +812,13 @@ def test_expired_token_raises():
 def test_tampered_token_raises():
     manager = JWTManager(secret="test-secret")
     token = manager.create_token(subject="system", scopes=[])
-    tampered = token[:-1] + ("A" if token[-1] != "A" else "B")
+    # Flip a character in the middle of the token rather than the last one:
+    # the final base64url character of a SHA-256 HMAC signature encodes 4
+    # content bits plus 2 unused padding bits, so tampering it can land on
+    # those padding bits and leave the decoded signature bytes unchanged,
+    # making the test flaky depending on the token's random content (jti).
+    middle = len(token) // 2
+    tampered = token[:middle] + ("A" if token[middle] != "A" else "B") + token[middle + 1:]
 
     with pytest.raises(pyjwt.InvalidTokenError):
         manager.verify_token(tampered)

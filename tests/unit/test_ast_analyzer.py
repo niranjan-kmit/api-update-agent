@@ -1,8 +1,7 @@
 # tests/unit/test_ast_analyzer.py
 from src.analysis.ast_analyzer import ASTAnalyzer
 
-SOURCE = """
-const charge = stripe.charges.create({ amount: 100 });
+SOURCE = """const charge = stripe.charges.create({ amount: 100 });
 const other = stripe.paymentIntents.create({ amount: 100 });
 """
 

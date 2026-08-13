@@ -30,7 +30,7 @@ class ASTAnalyzer:
                     row, column = callee.start_point
                     matches.append(
                         Match(
-                            line=row,
+                            line=row + 1,
                             column=column,
                             matched_text=text,
                             start_byte=callee.start_byte,

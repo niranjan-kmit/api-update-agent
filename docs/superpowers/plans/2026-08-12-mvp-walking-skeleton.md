@@ -6,12 +6,12 @@
 
 **Architecture:** A FastAPI service receives a signed Stripe webhook, normalizes it into an internal `ChangeEvent`, and synchronously runs a `RemediationPipeline`: clone the target repo read-only, run AST-based pattern matching and codemod generation inside a network-isolated Docker sandbox, commit the patch to a new branch, and open a GitHub pull request. Every step writes to an immutable audit log. This mirrors the ingress → auth/policy → no-egress sandbox → egress → PR → audit flow from `API Change Compliance Flow-2026-08-07-181554.pdf`, narrowed to one provider and one language.
 
-**Tech Stack:** Python 3.11, FastAPI, SQLAlchemy 2.0 (SQLite), PyJWT, `docker` SDK, `tree-sitter-languages`, PyGithub, pytest.
+**Tech Stack:** Python 3.11, FastAPI, SQLAlchemy 2.0 (SQLite), PyJWT, `docker` SDK, `tree-sitter-language-pack`, PyGithub, pytest.
 
 ## Global Constraints
 
 - Single provider for this plan: **Stripe** only (`src/providers/stripe_normalizer.py`). Other providers are out of scope — see Phase 2.
-- Single language for AST analysis: **JavaScript** only (via `tree-sitter-languages`). TypeScript/Python analyzers are out of scope for this plan.
+- Single language for AST analysis: **JavaScript** only (via `tree-sitter-language-pack`, which provides the same `get_parser("javascript")` API as the unmaintained `tree-sitter-languages` — chosen because it has published wheels for current Python versions). TypeScript/Python analyzers are out of scope for this plan.
 - Single Git host for PR creation: **GitHub** only (via PyGithub). GitLab is out of scope.
 - Database is **SQLite** via `DATABASE_URL` (default `sqlite:///./dev.db`, tests use `sqlite:///:memory:`). Swapping to Postgres later is a config change, not a code change, because all access goes through SQLAlchemy.
 - Pipeline execution is **synchronous** (the webhook handler calls the pipeline directly). No job queue/Redis — that's a scale concern for a later plan, not needed to prove the walking skeleton.
@@ -117,7 +117,7 @@ pydantic-settings==2.5.2
 sqlalchemy==2.0.35
 PyJWT==2.9.0
 docker==7.1.0
-tree-sitter-languages==1.10.2
+tree-sitter-language-pack==1.14.3
 PyGithub==2.4.0
 httpx==0.27.2
 pytest==8.3.3
@@ -181,17 +181,16 @@ Expected: FAIL with `ModuleNotFoundError: No module named 'src.config'`
 
 ```python
 # src/config.py
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env")
+
     database_url: str = "sqlite:///./dev.db"
     jwt_secret: str
     stripe_webhook_secret: str
     github_token: str
     sandbox_image: str = "api-update-agent-sandbox:latest"
-
-    class Config:
-        env_file = ".env"
 
 settings = Settings()
 ```
@@ -731,30 +730,35 @@ async def stripe_webhook(request: Request):
     signature = request.headers.get("X-Webhook-Signature", "")
 
     session = get_session(_engine)
-    remediation_id = str(uuid.uuid4())
-    audit = AuditLogger(session)
+    try:
+        remediation_id = str(uuid.uuid4())
+        audit = AuditLogger(session)
 
-    if not _webhook_security.verify(settings.stripe_webhook_secret, payload, signature):
-        audit.log_event(remediation_id, "webhook_rejected", {"reason": "invalid_signature"})
-        raise HTTPException(status_code=401, detail="Invalid signature")
+        if not _webhook_security.verify(settings.stripe_webhook_secret, payload, signature):
+            audit.log_event(remediation_id, "webhook_rejected", {"reason": "invalid_signature"})
+            raise HTTPException(status_code=401, detail="Invalid signature")
 
-    data = json.loads(payload)
-    change = normalize_stripe_event(data)
+        data = json.loads(payload)
+        change = normalize_stripe_event(data)
 
-    record = ApiChange(
-        provider=change.provider,
-        event_id=change.event_id,
-        payload=change.raw_payload,
-        status="received",
-        remediation_id=remediation_id,
-    )
-    session.add(record)
-    session.commit()
+        record = ApiChange(
+            provider=change.provider,
+            event_id=change.event_id,
+            payload=change.raw_payload,
+            status="received",
+            remediation_id=remediation_id,
+        )
+        session.add(record)
+        session.commit()
 
-    audit.log_event(remediation_id, "webhook_received", {"provider": change.provider, "event_id": change.event_id})
+        audit.log_event(remediation_id, "webhook_received", {"provider": change.provider, "event_id": change.event_id})
 
-    return {"status": "received", "id": change.event_id, "remediation_id": remediation_id}
+        return {"status": "received", "id": change.event_id, "remediation_id": remediation_id}
+    finally:
+        session.close()
 ```
+
+The `finally: session.close()` wraps the whole handler body so the session is released whether the request succeeds, is rejected with 401, or raises unexpectedly — without it, every request leaks a `Session`/connection, invisible in tests (single shared `StaticPool` connection under `:memory:` SQLite) but a real leak against a file-based or networked database.
 
 Add `import json` and `import os` at the top of `tests/integration/test_webhook_endpoint.py` if not already present (the `os` import was added in Task 1).
 
@@ -907,7 +911,7 @@ Expected: FAIL with `ModuleNotFoundError: No module named 'src.analysis.ast_anal
 ```python
 # src/analysis/ast_analyzer.py
 from dataclasses import dataclass
-from tree_sitter_languages import get_parser
+from tree_sitter_language_pack import get_parser
 
 @dataclass
 class Match:
@@ -1143,7 +1147,7 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-RUN pip install --no-cache-dir tree-sitter-languages==1.10.2
+RUN pip install --no-cache-dir tree-sitter-language-pack==1.14.3
 
 COPY src/ /app/src/
 
@@ -1288,7 +1292,7 @@ from src.orchestration.gitops_client import GitOpsClient
 
 def _init_bare_and_working_repo(tmp_path: Path) -> tuple[Path, Path]:
     remote = tmp_path / "remote.git"
-    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(remote)], check=True, capture_output=True)
 
     working = tmp_path / "working"
     working.mkdir()
@@ -1366,8 +1370,8 @@ class GitOpsClient:
         commit_message: str,
     ) -> None:
         subprocess.run(["git", "-C", repo_path, "checkout", "-b", branch_name], check=True, capture_output=True)
-        subprocess.run(["git", "-C", repo_path, "config", "user.email", "codeguardian@bot.local"], check=True)
-        subprocess.run(["git", "-C", repo_path, "config", "user.name", "CodeGuardian Bot"], check=True)
+        subprocess.run(["git", "-C", repo_path, "config", "user.email", "codeguardian@bot.local"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", repo_path, "config", "user.name", "CodeGuardian Bot"], check=True, capture_output=True)
 
         target = Path(repo_path) / file_path
         target.write_text(new_content)
@@ -1551,14 +1555,55 @@ def test_pipeline_creates_pr_when_matches_found():
 
     assert result.status == "remediated"
     assert result.pr_url == "https://github.com/acme/widgets/pull/1"
-    gitops.create_branch_and_commit.assert_called_once()
-    gitops.push.assert_called_once()
-    pr_generator.create_pull_request.assert_called_once()
+    gitops.create_branch_and_commit.assert_called_once_with(
+        repo_path=gitops.clone.return_value,
+        branch_name="codeguardian/evt_1",
+        file_path="src/payments.js",
+        new_content="stripe.paymentIntents.create();\n",
+        commit_message="fix: migrate stripe.charges.create to stripe.paymentIntents.create",
+    )
+    gitops.push.assert_called_once_with(gitops.clone.return_value, "codeguardian/evt_1", "https://example.invalid/acme/widgets.git")
+    pr_generator.create_pull_request.assert_called_once_with(
+        repo_full_name="acme/widgets",
+        branch_name="codeguardian/evt_1",
+        base_branch="main",
+        title="Migrate stripe.charges.create to stripe.paymentIntents.create",
+        body="Automated remediation for a stripe API deprecated change.\n\ntest change",
+    )
 
     events = audit.get_events("rem_1")
     event_types = [e.event_type for e in events]
     assert "pipeline_started" in event_types
     assert "pr_created" in event_types
+
+def test_pipeline_returns_error_when_analysis_fails():
+    sandbox = MagicMock()
+    sandbox.run_analysis.return_value = MagicMock(
+        error="target file not found", matches=[], codemod=None, file_path="src/payments.js"
+    )
+
+    gitops = MagicMock()
+    gitops.clone.return_value = tempfile.mkdtemp()
+
+    pr_generator = MagicMock()
+
+    engine = get_engine("sqlite:///:memory:")
+    init_db(engine)
+    session = get_session(engine)
+    audit = AuditLogger(session)
+
+    pipeline = RemediationPipeline(sandbox, gitops, pr_generator, audit, session)
+    result = pipeline.process(_change(), _repo_config(), remediation_id="rem_3")
+
+    assert result.status == "error"
+    assert result.pr_url is None
+    gitops.create_branch_and_commit.assert_not_called()
+    pr_generator.create_pull_request.assert_not_called()
+
+    events = audit.get_events("rem_3")
+    event_types = [e.event_type for e in events]
+    assert "analysis_failed" in event_types
+    assert any(e.detail.get("error") == "target file not found" for e in events if e.event_type == "analysis_failed")
 
 def test_pipeline_skips_pr_when_no_matches_found():
     sandbox = MagicMock()
@@ -1845,47 +1890,64 @@ async def stripe_webhook(request: Request):
     signature = request.headers.get("X-Webhook-Signature", "")
 
     session = get_session(_engine)
-    remediation_id = str(uuid.uuid4())
-    audit = AuditLogger(session)
+    try:
+        remediation_id = str(uuid.uuid4())
+        audit = AuditLogger(session)
 
-    if not _webhook_security.verify(settings.stripe_webhook_secret, payload, signature):
-        audit.log_event(remediation_id, "webhook_rejected", {"reason": "invalid_signature"})
-        raise HTTPException(status_code=401, detail="Invalid signature")
+        if not _webhook_security.verify(settings.stripe_webhook_secret, payload, signature):
+            audit.log_event(remediation_id, "webhook_rejected", {"reason": "invalid_signature"})
+            raise HTTPException(status_code=401, detail="Invalid signature")
 
-    data = json.loads(payload)
-    change = normalize_stripe_event(data)
+        data = json.loads(payload)
+        change = normalize_stripe_event(data)
 
-    record = ApiChange(
-        provider=change.provider,
-        event_id=change.event_id,
-        payload=change.raw_payload,
-        status="received",
-        remediation_id=remediation_id,
-    )
-    session.add(record)
-    session.commit()
+        record = ApiChange(
+            provider=change.provider,
+            event_id=change.event_id,
+            payload=change.raw_payload,
+            status="received",
+            remediation_id=remediation_id,
+        )
+        session.add(record)
+        session.commit()
 
-    audit.log_event(remediation_id, "webhook_received", {"provider": change.provider, "event_id": change.event_id})
+        audit.log_event(remediation_id, "webhook_received", {"provider": change.provider, "event_id": change.event_id})
 
-    repo_config = get_repo_config_for_provider(change.provider)
-    sandbox = SecureSandbox(image=settings.sandbox_image)
-    gitops_client = GitOpsClient()
-    pr_generator = PRGenerator(github_token=settings.github_token)
-    pipeline = RemediationPipeline(sandbox, gitops_client, pr_generator, audit, session)
+        repo_config = get_repo_config_for_provider(change.provider)
+        sandbox = SecureSandbox(image=settings.sandbox_image)
+        gitops_client = GitOpsClient()
+        pr_generator = PRGenerator(github_token=settings.github_token)
+        pipeline = RemediationPipeline(sandbox, gitops_client, pr_generator, audit, session)
 
-    result = pipeline.process(change, repo_config, remediation_id)
+        try:
+            result = pipeline.process(change, repo_config, remediation_id)
+        except Exception as exc:
+            audit.log_event(remediation_id, "pipeline_failed", {"error": str(exc)})
+            record.status = "error"
+            session.commit()
+            return {
+                "status": "received",
+                "id": change.event_id,
+                "remediation_id": remediation_id,
+                "pipeline_status": "error",
+                "pr_url": None,
+            }
 
-    record.status = result.status
-    session.commit()
+        record.status = result.status
+        session.commit()
 
-    return {
-        "status": "received",
-        "id": change.event_id,
-        "remediation_id": remediation_id,
-        "pipeline_status": result.status,
-        "pr_url": result.pr_url,
-    }
+        return {
+            "status": "received",
+            "id": change.event_id,
+            "remediation_id": remediation_id,
+            "pipeline_status": result.status,
+            "pr_url": result.pr_url,
+        }
+    finally:
+        session.close()
 ```
+
+The `try/except` around `pipeline.process()` ensures a real-world failure (git auth failure, Docker unavailable, a timeout) still produces an audit record and a controlled response instead of an unhandled 500 with the `ApiChange` row stuck at `status="received"` and no trace of what happened. Full idempotent-retry handling for duplicate webhook deliveries remains out of scope for this plan (see `docs/superpowers/specs/2026-08-11-enterprise-enhancements-design.md`).
 
 - [ ] **Step 5: Run the test to verify it passes**
 

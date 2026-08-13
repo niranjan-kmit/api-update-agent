@@ -96,6 +96,43 @@ def test_pipeline_skips_pr_when_no_matches_found():
     events = audit.get_events("rem_2")
     assert any(e.event_type == "no_matches_found" for e in events)
 
+def test_pipeline_reports_error_when_pr_creation_fails():
+    # A GitHub API failure after a successful push (permissions, rate limit, outage)
+    # must be caught and audited, not raised: the branch is already pushed, so the
+    # remediation record needs to show it reached PR creation and failed there.
+    sandbox = MagicMock()
+    sandbox.run_analysis.return_value = MagicMock(
+        error=None,
+        matches=[{"line": 1, "column": 0, "matched_text": "stripe.charges.create"}],
+        codemod={"patched_code": "stripe.paymentIntents.create();\n", "diff": "diff", "applied_count": 1},
+        file_path="src/payments.js",
+    )
+
+    gitops = MagicMock()
+    gitops.clone.return_value = tempfile.mkdtemp()
+
+    pr_generator = MagicMock()
+    pr_generator.create_pull_request.side_effect = RuntimeError("GitHub API error")
+
+    engine = get_engine("sqlite:///:memory:")
+    init_db(engine)
+    session = get_session(engine)
+    audit = AuditLogger(session)
+
+    pipeline = RemediationPipeline(sandbox, gitops, pr_generator, audit, session)
+    result = pipeline.process(_change(), _repo_config(), remediation_id="rem_4")
+
+    assert result.status == "error"
+    assert result.pr_url is None
+
+    events = audit.get_events("rem_4")
+    event_types = [e.event_type for e in events]
+    assert "pr_creation_failed" in event_types
+    assert "pr_created" not in event_types
+    assert any(
+        e.detail.get("error") == "GitHub API error" for e in events if e.event_type == "pr_creation_failed"
+    )
+
 def test_pipeline_returns_error_when_analysis_fails():
     sandbox = MagicMock()
     sandbox.run_analysis.return_value = MagicMock(

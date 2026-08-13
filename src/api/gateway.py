@@ -25,26 +25,29 @@ async def stripe_webhook(request: Request):
     signature = request.headers.get("X-Webhook-Signature", "")
 
     session = get_session(_engine)
-    remediation_id = str(uuid.uuid4())
-    audit = AuditLogger(session)
+    try:
+        remediation_id = str(uuid.uuid4())
+        audit = AuditLogger(session)
 
-    if not _webhook_security.verify(settings.stripe_webhook_secret, payload, signature):
-        audit.log_event(remediation_id, "webhook_rejected", {"reason": "invalid_signature"})
-        raise HTTPException(status_code=401, detail="Invalid signature")
+        if not _webhook_security.verify(settings.stripe_webhook_secret, payload, signature):
+            audit.log_event(remediation_id, "webhook_rejected", {"reason": "invalid_signature"})
+            raise HTTPException(status_code=401, detail="Invalid signature")
 
-    data = json.loads(payload)
-    change = normalize_stripe_event(data)
+        data = json.loads(payload)
+        change = normalize_stripe_event(data)
 
-    record = ApiChange(
-        provider=change.provider,
-        event_id=change.event_id,
-        payload=change.raw_payload,
-        status="received",
-        remediation_id=remediation_id,
-    )
-    session.add(record)
-    session.commit()
+        record = ApiChange(
+            provider=change.provider,
+            event_id=change.event_id,
+            payload=change.raw_payload,
+            status="received",
+            remediation_id=remediation_id,
+        )
+        session.add(record)
+        session.commit()
 
-    audit.log_event(remediation_id, "webhook_received", {"provider": change.provider, "event_id": change.event_id})
+        audit.log_event(remediation_id, "webhook_received", {"provider": change.provider, "event_id": change.event_id})
 
-    return {"status": "received", "id": change.event_id, "remediation_id": remediation_id}
+        return {"status": "received", "id": change.event_id, "remediation_id": remediation_id}
+    finally:
+        session.close()

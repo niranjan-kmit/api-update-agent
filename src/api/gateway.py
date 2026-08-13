@@ -1,7 +1,50 @@
-from fastapi import FastAPI
+import json
+import uuid
+from fastapi import FastAPI, Request, HTTPException
+from src.config import settings
+from src.providers.webhook_security import WebhookSecurity
+from src.providers.stripe_normalizer import normalize_stripe_event
+from src.storage.db import get_engine, init_db, get_session
+from src.storage.models import ApiChange
+from src.storage.audit import AuditLogger
 
 app = FastAPI(title="CodeGuardian API")
+
+_engine = get_engine(settings.database_url)
+init_db(_engine)
+
+_webhook_security = WebhookSecurity()
 
 @app.get("/health")
 async def health_check():
     return {"status": "healthy"}
+
+@app.post("/webhooks/stripe")
+async def stripe_webhook(request: Request):
+    payload = await request.body()
+    signature = request.headers.get("X-Webhook-Signature", "")
+
+    session = get_session(_engine)
+    remediation_id = str(uuid.uuid4())
+    audit = AuditLogger(session)
+
+    if not _webhook_security.verify(settings.stripe_webhook_secret, payload, signature):
+        audit.log_event(remediation_id, "webhook_rejected", {"reason": "invalid_signature"})
+        raise HTTPException(status_code=401, detail="Invalid signature")
+
+    data = json.loads(payload)
+    change = normalize_stripe_event(data)
+
+    record = ApiChange(
+        provider=change.provider,
+        event_id=change.event_id,
+        payload=change.raw_payload,
+        status="received",
+        remediation_id=remediation_id,
+    )
+    session.add(record)
+    session.commit()
+
+    audit.log_event(remediation_id, "webhook_received", {"provider": change.provider, "event_id": change.event_id})
+
+    return {"status": "received", "id": change.event_id, "remediation_id": remediation_id}

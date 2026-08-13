@@ -16,8 +16,8 @@ class GitOpsClient:
         commit_message: str,
     ) -> None:
         subprocess.run(["git", "-C", repo_path, "checkout", "-b", branch_name], check=True, capture_output=True)
-        subprocess.run(["git", "-C", repo_path, "config", "user.email", "codeguardian@bot.local"], check=True)
-        subprocess.run(["git", "-C", repo_path, "config", "user.name", "CodeGuardian Bot"], check=True)
+        subprocess.run(["git", "-C", repo_path, "config", "user.email", "codeguardian@bot.local"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", repo_path, "config", "user.name", "CodeGuardian Bot"], check=True, capture_output=True)
 
         target = Path(repo_path) / file_path
         target.write_text(new_content)

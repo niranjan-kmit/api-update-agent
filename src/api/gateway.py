@@ -7,6 +7,11 @@ from src.providers.stripe_normalizer import normalize_stripe_event
 from src.storage.db import get_engine, init_db, get_session
 from src.storage.models import ApiChange
 from src.storage.audit import AuditLogger
+from src.container.sandbox import SecureSandbox
+from src.orchestration.gitops_client import GitOpsClient
+from src.orchestration.pr_generator import PRGenerator
+from src.orchestration.pipeline import RemediationPipeline
+from src.orchestration.repo_registry import get_repo_config_for_provider
 
 app = FastAPI(title="CodeGuardian API")
 
@@ -48,6 +53,23 @@ async def stripe_webhook(request: Request):
 
         audit.log_event(remediation_id, "webhook_received", {"provider": change.provider, "event_id": change.event_id})
 
-        return {"status": "received", "id": change.event_id, "remediation_id": remediation_id}
+        repo_config = get_repo_config_for_provider(change.provider)
+        sandbox = SecureSandbox(image=settings.sandbox_image)
+        gitops_client = GitOpsClient()
+        pr_generator = PRGenerator(github_token=settings.github_token)
+        pipeline = RemediationPipeline(sandbox, gitops_client, pr_generator, audit, session)
+
+        result = pipeline.process(change, repo_config, remediation_id)
+
+        record.status = result.status
+        session.commit()
+
+        return {
+            "status": "received",
+            "id": change.event_id,
+            "remediation_id": remediation_id,
+            "pipeline_status": result.status,
+            "pr_url": result.pr_url,
+        }
     finally:
         session.close()
